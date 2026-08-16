@@ -93,7 +93,10 @@ def local_day(value):
 def normalize_model(raw):
   """kimi-code/k3, kimi-k3 and opencode-go/kimi-k3 all mean the same k3."""
   model = str(raw or "kimi-code").rsplit("/", 1)[-1]
-  model = model[len("kimi-"):] if model.startswith("kimi-") else model
+  # kimi-k3 is an alias for k3, but kimi-for-coding is itself the canonical
+  # model id and must not turn into the misleading "for-coding" bucket.
+  if model.startswith("kimi-") and not model.startswith("kimi-for-coding"):
+    model = model[len("kimi-"):]
   return model or "kimi-code"
 
 
@@ -267,12 +270,23 @@ def scan_opencode_sessions():
     return
   try:
     conn.execute("PRAGMA query_only = ON")
-    for session_id, raw in conn.execute("SELECT session_id, data FROM message"):
+    # Current opencode releases call the built-in integration
+    # "kimi-for-coding"; older databases used "kimi". Filter in SQLite so a
+    # large history from unrelated providers never has to cross into Python.
+    for session_id, raw in conn.execute(
+      "SELECT session_id, data FROM message"
+      " WHERE data LIKE '%\"role\"%:%\"assistant\"%'"
+      " AND (data LIKE '%\"providerID\"%:%\"kimi-for-coding\"%'"
+      " OR data LIKE '%\"providerID\"%:%\"kimi\"%')"
+      " AND CASE WHEN json_valid(data) THEN json_extract(data, '$.role') END = 'assistant'"
+      " AND CASE WHEN json_valid(data) THEN json_extract(data, '$.providerID') END"
+      " IN ('kimi-for-coding', 'kimi')"
+    ):
       try:
         entry = json.loads(raw)
         if not isinstance(entry, dict) or entry.get("role") != "assistant":
           continue
-        if str(entry.get("providerID") or "") != "kimi":
+        if str(entry.get("providerID") or "") not in ("kimi-for-coding", "kimi"):
           continue
         tokens = entry.get("tokens") or {}
         cache = tokens.get("cache") or {}

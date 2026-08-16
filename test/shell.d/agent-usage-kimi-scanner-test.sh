@@ -9,7 +9,8 @@ TEST_HOME=$(mktemp -d)
 trap 'rm -rf "$TEST_HOME"' EXIT
 
 mkdir -p "$TEST_HOME/.kimi-code/sessions/wd_test/session_aaaa/agents/kimi" \
-         "$TEST_HOME/.pi/agent/sessions/wd_test"
+         "$TEST_HOME/.pi/agent/sessions/wd_test" \
+         "$TEST_HOME/.local/share/opencode"
 now_ms=$(( $(date +%s) * 1000 ))
 old_ms=$(( ($(date +%s) - 3 * 86400) * 1000 ))
 
@@ -23,24 +24,64 @@ cat >"$TEST_HOME/.pi/agent/sessions/wd_test/session-pi.jsonl" <<EOF
 {"type":"message","id":"pi-1","timestamp":"$(date -u -d "@$((now_ms / 1000))" +%Y-%m-%dT%H:%M:%SZ)","message":{"role":"assistant","provider":"kimi-coding","model":"k3","usage":{"input":400,"output":100,"cacheRead":50,"cacheWrite":0,"totalTokens":550}}}
 EOF
 
+python3 - "$TEST_HOME/.local/share/opencode/opencode.db" "$now_ms" <<'PY'
+import json
+import sqlite3
+import sys
+
+db, now_ms = sys.argv[1], int(sys.argv[2])
+conn = sqlite3.connect(db)
+conn.execute("CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT)")
+
+def message(id, provider, model, role="assistant", input=0, output=0, reasoning=0, read=0, write=0):
+  return (id, "session-opencode", json.dumps({
+    "role": role,
+    "providerID": provider,
+    "modelID": model,
+    "time": {"created": now_ms},
+    "tokens": {
+      "input": input,
+      "output": output,
+      "reasoning": reasoning,
+      "cache": {"read": read, "write": write},
+    },
+  }))
+
+conn.executemany("INSERT INTO message VALUES (?, ?, ?)", [
+  message("current", "kimi-for-coding", "kimi-for-coding", input=600, output=120, reasoning=30, read=200, write=50),
+  message("legacy", "kimi", "kimi-k3", input=40, output=10),
+  message("user", "kimi-for-coding", "kimi-for-coding", role="user", input=999),
+  message("proxy", "kimi-for-coding-proxy", "kimi-for-coding", input=999),
+  message("empty", "kimi-for-coding", "kimi-for-coding"),
+])
+conn.commit()
+conn.close()
+PY
+
 result=$(HOME="$TEST_HOME" KIMI_CODE_HOME="$TEST_HOME/.kimi-code" \
+  XDG_CACHE_HOME="$TEST_HOME/.cache" XDG_DATA_HOME="$TEST_HOME/.local/share" \
   "$ROOT/bin/omarchy-agent-usage-kimi" --local-only)
 
-[[ $(jq -r '.todayTotalTokens' <<<"$result") == "2800" ]] ||
-  fail "Kimi sums native and pi usage without double-counting" "$result"
-[[ $(jq -r '.modelUsage.k3.inputTokens' <<<"$result") == "1900" ]] ||
-  fail "Kimi buckets k3 input tokens once from native+pi" "$result"
-[[ $(jq -r '.modelUsage.k3.outputTokens' <<<"$result") == "400" ]] ||
-  fail "Kimi buckets k3 output tokens once from native+pi" "$result"
+[[ $(jq -r '.todayTotalTokens' <<<"$result") == "3850" ]] ||
+  fail "Kimi sums native, pi, and opencode usage without double-counting" "$result"
+[[ $(jq -r '.modelUsage.k3.inputTokens' <<<"$result") == "1940" ]] ||
+  fail "Kimi buckets k3 input tokens once from native, pi, and legacy opencode" "$result"
+[[ $(jq -r '.modelUsage.k3.outputTokens' <<<"$result") == "410" ]] ||
+  fail "Kimi buckets k3 output tokens once from native, pi, and legacy opencode" "$result"
 [[ $(jq -r '.modelUsage.k3.cacheReadInputTokens' <<<"$result") == "450" ]] ||
   fail "Kimi buckets k3 cache reads once from native+pi" "$result"
 [[ $(jq -r '.modelUsage.k3.cacheCreationInputTokens' <<<"$result") == "50" ]] ||
   fail "Kimi buckets k3 cache writes once from native+pi" "$result"
 [[ $(jq -c '.modelUsage.k2.inputTokens' <<<"$result") == "50" ]] ||
   fail "Kimi keeps the older k2 model in its own bucket" "$result"
+jq -e '.modelUsage["kimi-for-coding"] == {inputTokens:600, outputTokens:150, cacheReadInputTokens:200, cacheCreationInputTokens:50}' \
+  <<<"$result" >/dev/null ||
+  fail "Kimi recognizes the current opencode provider and preserves its canonical model id" "$result"
+[[ $(jq -r '.todayPrompts' <<<"$result") == "5" ]] ||
+  fail "Kimi ignores unrelated, user, and zero-token opencode rows" "$result"
 [[ $(jq -c '.id' <<<"$result") == '"kimi"' ]] ||
   fail "Kimi record identifies itself" "$result"
-pass "Kimi local scan merges native+pi into one model"
+pass "Kimi local scan merges native, pi, and opencode usage"
 
 # ---------------------------------------------------------------- limits
 # The CLI's FileTokenStorage shape: a non-expired token so the collector
@@ -79,6 +120,7 @@ for _ in $(seq 1 50); do
 done
 
 quota=$(HOME="$TEST_HOME" KIMI_CODE_HOME="$TEST_HOME/.kimi-code" \
+  XDG_CACHE_HOME="$TEST_HOME/.cache" XDG_DATA_HOME="$TEST_HOME/.local/share" \
   KIMI_CODE_BASE_URL="http://127.0.0.1:$PORT" \
   "$ROOT/bin/omarchy-agent-usage-kimi")
 
